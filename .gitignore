@@ -2,6 +2,9 @@
 /build/
 /sdkconfig.old
 
+# ESP-IDF Component Manager 下载的依赖源码
+/managed_components/
+
 # VS Code 本机工具路径和串口
 /.vscode/settings.json
 /.vscode/c_cpp_properties.json

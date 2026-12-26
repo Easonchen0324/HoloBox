@@ -85,6 +85,12 @@ typedef struct
 extern _spilcd_dev spilcddev;;
 extern esp_lcd_panel_handle_t panel_handle;
 
+/** SPI 像素发送完成回调。中断上下文调用，context 为注册时提供的参数。 */
+typedef void (*spilcd_transfer_done_cb_t)(void *context);
+
+/* 在面板已初始化且总线空闲时注册显示层的完成通知。 */
+void spilcd_set_transfer_done_callback(spilcd_transfer_done_cb_t callback, void *context);
+
 /* 函数声明 */
 esp_err_t spilcd_init(void);                /* spilcd初始化 */
 void spilcd_display_dir(uint8_t dir);       /* 设置屏幕方向 */

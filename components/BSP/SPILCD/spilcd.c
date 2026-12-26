@@ -21,7 +21,13 @@
 #include "spilcd.h"
 #include "spilcdfont.h"
 
-DRAM_ATTR uint8_t refresh_done_flag = 0;    
+/* 供任务等待旧绘图接口的刷新，传输完成时由 SPI 中断置位。 */
+DRAM_ATTR volatile uint8_t refresh_done_flag = 0;
+
+/* 显示层在初始化且总线空闲时设置，SPI 中断只读取。 */
+static spilcd_transfer_done_cb_t transfer_done_callback;
+static void *transfer_done_context;
+
 esp_lcd_panel_handle_t panel_handle = NULL;
 _spilcd_dev spilcddev;
 #define SPI_LCD_TYPE    1           /* SPI接口屏幕类型（1：2.4寸SPILCD  0：1.3寸SPILCD） */ 
@@ -35,11 +41,38 @@ uint16_t spilcd_width  = 240;       /* 屏幕的宽度 240(横屏) */
 uint16_t spilcd_height = 240;       /* 屏幕的宽度 240(横屏) */
 #endif                              /* 1.3寸SPI_LCD屏幕 */
 
-static bool notify_lcd_flush_ready(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_io_event_data_t *edata, void *user_ctx)
+/**
+ * @brief 通知正在等待的任务和显示层，SPI 已经发送完像素。
+ * @param panel_io 完成传输的 SPI 面板接口，此处未使用。
+ * @param event 传输完成事件，此处未使用。
+ * @param user_ctx 面板注册时的上下文，此处未使用。
+ * @return false，回调未请求在退出中断时切换任务。
+ */
+static bool notify_lcd_flush_ready(esp_lcd_panel_io_handle_t panel_io,
+                                  esp_lcd_panel_io_event_data_t *event, void *user_ctx)
 {
-    bool temp = (void *)user_ctx;
+    (void)panel_io;
+    (void)event;
+    (void)user_ctx;
+
     refresh_done_flag = 1;
+    if (transfer_done_callback != NULL)
+    {
+        transfer_done_callback(transfer_done_context);
+    }
     return false;
+}
+
+/**
+ * @brief 设置显示层的 SPI 传输完成通知。
+ * @param callback 在中断中执行的回调，传入 NULL 可取消通知。
+ * @param context 透传到回调的上下文指针。
+ * @return 无。只在面板初始化完成、没有待发送事务时调用。
+ */
+void spilcd_set_transfer_done_callback(spilcd_transfer_done_cb_t callback, void *context)
+{
+    transfer_done_context = context;
+    transfer_done_callback = callback;
 }
 
 /**
@@ -144,34 +177,41 @@ void spilcd_display_dir(uint8_t dir)
  */
 void spilcd_clear(uint16_t color)
 {
-    /* 以40行作为缓冲,提高速率,若出现内存不足,可以减少缓冲行数 */
-    uint16_t *buffer = heap_caps_malloc(spilcddev.width * sizeof(uint16_t) * 40, MALLOC_CAP_DMA);
-    uint16_t color_tmp = ((color & 0x00FF) << 8) | ((color & 0xFF00) >> 8);   /* 需要转换一下颜色值 */
-    if (NULL == buffer)
+    /* 复用 40 行 DMA 缓冲，限制两种屏幕配置下的清屏内存开销。 */
+    const uint16_t rows_per_transfer = 40;
+    const size_t pixel_count = (size_t)spilcddev.width * rows_per_transfer;
+    uint16_t *buffer = heap_caps_malloc(pixel_count * sizeof(*buffer), MALLOC_CAP_DMA);
+    if (buffer == NULL)
     {
-        ESP_LOGE("TAG", "Memory for bitmap is not enough");
-    }
-    else
-    {
-        for (uint32_t i = 0; i < spilcddev.width * 40; i++)
-        {
-            buffer[i] = color_tmp;
-        }
-        
-        for (uint16_t y = 0; y < spilcddev.height; y+=40)
-        {
-            esp_lcd_panel_draw_bitmap(panel_handle, 0, y, spilcddev.width, y + 40, buffer);
-        }
+        ESP_LOGE("spilcd", "Memory for bitmap is not enough");
+        return;
     }
 
-    refresh_done_flag = 0;
-
-    do
+    const uint16_t panel_color = __builtin_bswap16(color);
+    for (size_t index = 0; index < pixel_count; ++index)
     {
-        /* 等待内部缓存刷新完成 */
-        vTaskDelay(1);
+        buffer[index] = panel_color;
     }
-    while (refresh_done_flag != 1);
+
+    /* 提交前清除标记，避免传输已完成时覆盖中断通知。每块发送完才复用缓冲。 */
+    for (uint16_t y = 0; y < spilcddev.height; y += rows_per_transfer)
+    {
+        const uint16_t next_y = y + rows_per_transfer;
+        const uint16_t end_y = next_y < spilcddev.height ? next_y : spilcddev.height;
+
+        refresh_done_flag = 0;
+        esp_err_t result = esp_lcd_panel_draw_bitmap(panel_handle, 0, y, spilcddev.width, end_y, buffer);
+        if (result != ESP_OK)
+        {
+            ESP_LOGE("spilcd", "Clear transfer failed: %s", esp_err_to_name(result));
+            break;
+        }
+
+        while (refresh_done_flag == 0)
+        {
+            vTaskDelay(1);
+        }
+    }
 
     heap_caps_free(buffer);
 }
