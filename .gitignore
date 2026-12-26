@@ -1,0 +1,7 @@
+# ESP-IDF 本机构建产物
+/build/
+/sdkconfig.old
+
+# VS Code 本机工具路径和串口
+/.vscode/settings.json
+/.vscode/c_cpp_properties.json
